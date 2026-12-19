@@ -161,6 +161,10 @@ export class Game {
   }
   // ================================================================= loading (genuine progress)
   async load(progress) {
+    // Diagnostic checkpoints let each startup stage run in a fresh browser process, without
+    // starting later stages. Only available behind ?test; ordinary game startup is unchanged.
+    const stopAt = TEST ? new URLSearchParams(location.search).get('bootStop') : null;
+    const checkpoint = (name) => { if (stopAt === name) { window.__bootStopped = name; return true; } return false; };
     const q = Settings.get('quality'); const step = (a, b) => (p, label) => progress(a + (b - a) * p, label);
     progress(0, 'Loading fonts'); const realCars = (/[?&]noreal\b/.test(location.search) ? Promise.resolve([]) : preloadRealModels()).then((t) => console.info('[COLOMBO] real-car bodies:', t.join(', ') || 'none (procedural)')).catch((e) => console.warn('[vehicles] real bodies:', e)); // real-car bodies (RealModels.js) download / decode alongside the fonts and textures
     try { await Promise.race([Promise.all(['600 32px "Noto Sans Sinhala"', '600 32px "Noto Sans Tamil"', '700 32px "Barlow Condensed"', '600 32px "Cormorant Garamond"', '500 16px "Manrope"', '600 16px "Manrope"', '700 16px "Manrope"', '800 16px "Manrope"', '700 32px "Cormorant Garamond"'].map((f) => document.fonts.load(f, 'අආ தமி Aa'))), wait(6000)]); } catch (e) { console.warn('font load', e); }
@@ -171,6 +175,7 @@ export class Game {
     await preloadTextures(); // 60th: parts given their own material in the Texture Studio are generated on it (src/debug/TexRuntime.js preload)
     this.world = new World(this.scene); this.world.setQuality(q);
     await this.world.build(step(0.24, 0.72), q); try { this.renderer.initTexture(skyVisTex); } catch (e) { console.warn('skyVis upload', e); } // 79th: the baked sky-visibility map into its shared GL texture (SkyVis.js)
+    if (checkpoint('world')) return;
     this.collision = this.world.collision;
     this.initPower();
     progress(0.73, 'Sky, sea and monsoon'); await tick();
@@ -191,6 +196,7 @@ export class Game {
       const crews = []; for (let id = 0; id < CREW_LOOKS.police; id++) for (let k = 0; k < 2; k++) crews.push([id, k, false]); for (let id = 0; id < CREW_LOOKS.ems; id++) for (let k = 0; k < 2; k++) crews.push([id, k, true]); for (let id = 0; id < CREW_LOOKS.rs; id++) for (let k = 0; k < 2; k++) crews.push([id, k, 'rsvan']); // (80th: roadside mechanics)
       for (const sp of stationSpecs()) { try { new Character(sp).dispose(); } catch (e) { console.warn('station staff prewarm', e); } } // Fort station clerks, announcer, vendors (StationLife.js)
       for (let i = 0; i < crews.length; i++) { const [id, k, ems] = crews[i]; try { new Character(crewSpec(id, k, ems)).dispose(); } catch (e) { console.warn('crew prewarm', e); } if (i % 6 === 5) { progress(0.86, 'Police and ambulance crews'); await tick(); } } }
+    if (checkpoint('people')) return;
     progress(0.86, 'Tuk-tuks, buses and traffic'); await tick();
     this.traffic = new Traffic(this.scene, this.collision, bus); this.traffic.crowd = this.crowd; setBodiesCollision(this.collision); // nudged people never pushed into walls (Bodies.separate)
     this.trains = new Trains(this.scene); this.traffic.obstacles = this.trains.bodies; this.traffic.rail = this.trains; if (this.headRig) this.headRig.rail = this.trains; // running trains + level crossings (57th: their headlights take a pooled real beam)
@@ -200,6 +206,7 @@ export class Game {
     this.cricket = new StreetCricket(this);
     { // 81st: dynamic city events — venue sites measured, shared event materials / chair geometry, staff + performer bodies built now (never mid-game)
       progress(0.865, 'City events'); await tick(); this.cityEvents = TEST && new URLSearchParams(location.search).has('noev') ? null : new CityEvents(this); /* &noev: tests only — the before/after baseline */ if (this.cityEvents) try { await this.cityEvents.prewarm(tick); const sp = this.cityEvents.specs(); for (let i = 0; i < sp.length; i++) { try { new Character(sp[i]).dispose(); } catch (e) { console.warn('event staff prewarm', e); } if (i % 8 === 7) await tick(); } } catch (e) { console.warn('city events prewarm', e); } }
+    if (checkpoint('events')) return;
     this.birds = new Birds(this); // house crows, rock pigeons, rose-ringed parakeets
     this.player = new Player(this.scene, this.camera, this.collision, bus); this.player.crowd = this.crowd;
     // 90th: the player and vehicles bend the GPU grass around them (GrassGPU: a few uniforms, trails recover over ~2.5 s)
@@ -222,6 +229,7 @@ export class Game {
     // 66th: the police units — squad cars, jeeps and their crews — are built now and kept off the map; wanted levels, patrols
     // and roadblocks take them from this pool and hand them back (PoliceResponse / UnitPool): nothing is built mid-chase
     try { await this.police.pool.prepare((k) => progress(0.9 + 0.03 * k, 'Police units'), tick); } catch (e) { console.warn('police pool', e); }
+    if (checkpoint('police')) return;
     progress(0.93, 'Compiling shaders'); await tick();
     await bootRuntime(this); // saved animation / NPC edits (src/debug, only loaded when some were saved)
     await bootTextures(this); // 59th: Texture Studio replacements (texture-pack/ or the Studio's saved manifest; nothing is loaded when there are none)
@@ -237,11 +245,15 @@ export class Game {
     };
     reflSkipProviders.add(this._reflProv);
     try { await this.compileForGame(this.scene, 15000); } catch (e) { console.warn('compile', e); } // the main pass's programs (see compileForGame)
+    if (checkpoint('shaders')) return;
     this.wireEvents();
     DevLock.install(() => { try { this.hud.notify('Developer tools activated', 'Console ( ` ) and Texture Studio are back', 'success', 4); } catch (e) { /* menu */ } }); // the secret code works anywhere in the game
     if (TEST) { window.__BankSound = BankSound; window.__STUNTS = STUNTS; window.__HUMPS = HUMPS; window.__Input = Input; window.__L = L; window.__Vehicle = Vehicle; window.__Character = Character; window.__makePoliceAppearance = makePoliceAppearance; window.__THREE = THREE; window.__lightSets = { forceNightSet, lightLevel, nightSetOn: () => lightLevel() > 0 }; this.stepSim = async (n, dt = 0.05, keys = []) => { for (const k of keys) Input.down.add(k); for (let i = 0; i < n; i++) { this.updatePlay(dt); if (i === 0) Input.pressed.clear(); for (let j = 0; j < 12; j++) await null; /* let story/director promise chains advance like real frames */ } for (const k of keys) Input.down.delete(k); return { x: this.player.x, z: this.player.z, y: this.player.y, v: this.player.vehicle && this.player.vehicle.type, speed: this.player.vehicle ? this.player.vehicle.speed : this.player.speed }; }; }
     progress(1, 'Colombo is ready');
+    if (checkpoint('ready')) return;
+    if (TEST && new URLSearchParams(location.search).has('norender')) this.noRender = true;
     this.last = performance.now(); this.mode = 'intro'; this.loop();
+    if (checkpoint('loop')) return;
   }
   // ================================================================= presentation flow
   async boot() {
@@ -262,11 +274,18 @@ export class Game {
       // exporter advances frame by frame with the picture, so music, dialogue and effects land on the exact video frame
       if (quick === 'trailer2' && new URLSearchParams(location.search).get('export') && window.OfflineAudioContext) Audio.init(new OfflineAudioContext(2, 48000 * 150, 48000));
       await this.load((p, l) => { window.__progress = [p, l]; });
+      if (window.__bootStopped) return; // ?test&bootStop=stage: isolate this completed startup stage
       if (quick === 'new') return this.newGame();
       if (quick === 'trailer') return this.playTrailer(1);
       if (quick === 'trailer2') return this.playTrailer(2);
       if (new URLSearchParams(location.search).get('warm')) await this.enterLoading([[-140, -891.8]]); // &warm=1: the real enter-game loading (streaming, vehicle warm, shader compile) like a player gets
-      this.story.state = Story.freshState(); this.squad.reset(); this.mode = 'play'; this.atmos.hour = 17; this.setupRoomDoor(); this.world.warm(-140, -892); this.player.teleport(-140, -891.8, Math.PI / 2);
+      const quickCheckpoint = (name) => { if (new URLSearchParams(location.search).get('bootStop') === name) { window.__bootStopped = name; return true; } return false; };
+      this.story.state = Story.freshState(); this.squad.reset(); this.mode = 'play'; this.atmos.hour = 17; this.setupRoomDoor();
+      if (quickCheckpoint('quick-core')) return;
+      this.world.warm(-140, -892);
+      if (quickCheckpoint('quick-world')) return;
+      this.player.teleport(-140, -891.8, Math.PI / 2);
+      if (quickCheckpoint('quick-player')) return;
       this.player.cinematic = false; this.player.control = true; this.hud.show(true); this.hud.fade(0, 0.3); this.story.setupWorldActivities(); this.story.startMission('m0', 0); return;
     }
     await this.screens.studioIntro((p) => this.load(p));
