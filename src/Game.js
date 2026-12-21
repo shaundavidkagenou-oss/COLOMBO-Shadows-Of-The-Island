@@ -53,6 +53,8 @@ import { updateVehicleLOD, setHeadPoolNight, Vehicle, HeadlightRig, setVehicleLO
 import { VehicleDamage } from './vehicles/VehicleDamage.js';
 import { FlashlightRig } from './police/Firefight.js';
 import { World } from './world/World.js';
+import { skipInRefl, reflSkipProviders } from './world/Water.js';
+import { LINES } from './story/Lines.js';
 import { Interiors } from './world/Interiors.js';
 import * as L from './world/Layout.js';
 import { Crowd } from './actors/Crowd.js';
@@ -129,8 +131,9 @@ export class Game {
   constructor(root) {
     this.root = root; this.bus = bus; this.clock = 0; this.dt = 0; this.mode = 'boot'; this.paused = false; this.radio = 0; this.autosaveT = 0; this.fps = 60; this.indoor = false;
     this.ghost = { x: 1e7, z: 1e7, y: 0, yaw: 0, speed: 0, vehicle: null, crouching: false, sprinting: false, ch: null, isGhost: true }; // stand-in player for menu/intro simulation
-    const preset = Settings.preset;
     this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance', stencil: false, reversedDepthBuffer: true }); // reversed-Z + float depth (PostFX target): uniform depth precision near and far, so windows, signs, glass and paving never z-fight (falls back to standard depth without EXT_clip_control)
+    if (!Settings.hasSaved && !TEST) Settings.autoTune(gpuInfo(this.renderer)); // first boot on mid/low GPUs (e.g. GTX 1660 Super): balanced 60+ FPS defaults
+    const preset = Settings.preset;
     TexLib.init(this.renderer); this.renderer.localClippingEnabled = true; // Street Customs roller door (a clip plane on that one material only; nothing else pays for it)
     this.dynK = 1; this.dynT = 0; this.dynHold = 0; this.dynUpAt = -1e9; this.renderer.setPixelRatio(this.basePR());
     this.renderer.setSize(innerWidth, innerHeight); this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -158,6 +161,10 @@ export class Game {
   }
   // ================================================================= loading (genuine progress)
   async load(progress) {
+    // Diagnostic checkpoints let each startup stage run in a fresh browser process, without
+    // starting later stages. Only available behind ?test; ordinary game startup is unchanged.
+    const stopAt = TEST ? new URLSearchParams(location.search).get('bootStop') : null;
+    const checkpoint = (name) => { if (stopAt === name) { window.__bootStopped = name; return true; } return false; };
     const q = Settings.get('quality'); const step = (a, b) => (p, label) => progress(a + (b - a) * p, label);
     progress(0, 'Loading fonts'); const realCars = (/[?&]noreal\b/.test(location.search) ? Promise.resolve([]) : preloadRealModels()).then((t) => console.info('[COLOMBO] real-car bodies:', t.join(', ') || 'none (procedural)')).catch((e) => console.warn('[vehicles] real bodies:', e)); // real-car bodies (RealModels.js) download / decode alongside the fonts and textures
     try { await Promise.race([Promise.all(['600 32px "Noto Sans Sinhala"', '600 32px "Noto Sans Tamil"', '700 32px "Barlow Condensed"', '600 32px "Cormorant Garamond"', '500 16px "Manrope"', '600 16px "Manrope"', '700 16px "Manrope"', '800 16px "Manrope"', '700 32px "Cormorant Garamond"'].map((f) => document.fonts.load(f, 'අආ தமி Aa'))), wait(6000)]); } catch (e) { console.warn('font load', e); }
@@ -168,6 +175,7 @@ export class Game {
     await preloadTextures(); // 60th: parts given their own material in the Texture Studio are generated on it (src/debug/TexRuntime.js preload)
     this.world = new World(this.scene); this.world.setQuality(q);
     await this.world.build(step(0.24, 0.72), q); try { this.renderer.initTexture(skyVisTex); } catch (e) { console.warn('skyVis upload', e); } // 79th: the baked sky-visibility map into its shared GL texture (SkyVis.js)
+    if (checkpoint('world')) return;
     this.collision = this.world.collision;
     this.initPower();
     progress(0.73, 'Sky, sea and monsoon'); await tick();
@@ -179,15 +187,16 @@ export class Game {
     this.headRig = new HeadlightRig(this.scene, { count: Settings.get('quality') === 'low' ? 2 : 4, shadows: Settings.preset.shadows, shadowRes: Settings.get('quality') === 'ultra' ? 2048 : 1024 }); // real headlight beams (pool created once at load)
     this.headRig.collision = this.collision; // headlight light-pool decals stop at trunks, poles and walls
     progress(0.76, 'People of Colombo'); await tick();
-    this.crowd = new Crowd(this.scene, this.collision, bus);
+    this.crowd = new Crowd(this.scene, this.collision, bus); skipInRefl(this.crowd.group);
     this.ragdolls = new RagdollWorld(this.collision); this.crowd.ragdolls = this.ragdolls; this.caps = new LooseCaps(this.scene, this.collision); this.ragdolls.caps = this.caps; // police caps that come off (src/actors/LooseCaps.js)
     // dead NPCs go limp: verlet ragdolls (src/actors/Ragdoll.js)
-    this.blood = new Blood(this.scene, this.collision); this.crowd.blood = this.blood; // impact spray, splats, pools (Settings → Blood effects)
+    this.blood = new Blood(this.scene, this.collision); this.crowd.blood = this.blood; for (const m of this.blood.reflMeshes || []) skipInRefl(m); // impact spray, splats, pools (Settings → Blood effects)
     { const N = this.crowd.specTarget(); for (let i = 0; i < N; i += 8) { this.crowd.prepareSpecs(Math.min(8, N - i)); progress(0.76 + 0.1 * (i / N), 'People of Colombo'); await tick(); } }
     { // police / ambulance crews: their looks are a fixed set (PoliceResponse.crewSpec) — build the bodies now, not mid-chase
       const crews = []; for (let id = 0; id < CREW_LOOKS.police; id++) for (let k = 0; k < 2; k++) crews.push([id, k, false]); for (let id = 0; id < CREW_LOOKS.ems; id++) for (let k = 0; k < 2; k++) crews.push([id, k, true]); for (let id = 0; id < CREW_LOOKS.rs; id++) for (let k = 0; k < 2; k++) crews.push([id, k, 'rsvan']); // (80th: roadside mechanics)
       for (const sp of stationSpecs()) { try { new Character(sp).dispose(); } catch (e) { console.warn('station staff prewarm', e); } } // Fort station clerks, announcer, vendors (StationLife.js)
       for (let i = 0; i < crews.length; i++) { const [id, k, ems] = crews[i]; try { new Character(crewSpec(id, k, ems)).dispose(); } catch (e) { console.warn('crew prewarm', e); } if (i % 6 === 5) { progress(0.86, 'Police and ambulance crews'); await tick(); } } }
+    if (checkpoint('people')) return;
     progress(0.86, 'Tuk-tuks, buses and traffic'); await tick();
     this.traffic = new Traffic(this.scene, this.collision, bus); this.traffic.crowd = this.crowd; setBodiesCollision(this.collision); // nudged people never pushed into walls (Bodies.separate)
     this.trains = new Trains(this.scene); this.traffic.obstacles = this.trains.bodies; this.traffic.rail = this.trains; if (this.headRig) this.headRig.rail = this.trains; // running trains + level crossings (57th: their headlights take a pooled real beam)
@@ -197,6 +206,7 @@ export class Game {
     this.cricket = new StreetCricket(this);
     { // 81st: dynamic city events — venue sites measured, shared event materials / chair geometry, staff + performer bodies built now (never mid-game)
       progress(0.865, 'City events'); await tick(); this.cityEvents = TEST && new URLSearchParams(location.search).has('noev') ? null : new CityEvents(this); /* &noev: tests only — the before/after baseline */ if (this.cityEvents) try { await this.cityEvents.prewarm(tick); const sp = this.cityEvents.specs(); for (let i = 0; i < sp.length; i++) { try { new Character(sp[i]).dispose(); } catch (e) { console.warn('event staff prewarm', e); } if (i % 8 === 7) await tick(); } } catch (e) { console.warn('city events prewarm', e); } }
+    if (checkpoint('events')) return;
     this.birds = new Birds(this); // house crows, rock pigeons, rose-ringed parakeets
     this.player = new Player(this.scene, this.camera, this.collision, bus); this.player.crowd = this.crowd;
     // 90th: the player and vehicles bend the GPU grass around them (GrassGPU: a few uniforms, trails recover over ~2.5 s)
@@ -210,7 +220,7 @@ export class Game {
     this.applyDensity();
     progress(0.9, 'Lighting'); await tick();
     this.post = new PostFX(this.renderer, this.scene, this.camera); this.post.setCine(Settings.get('lensFlare') !== false, Settings.get('lightShafts') !== false); this.post.build({ bloom: Settings.preset.bloom, ao: Settings.preset.ao, cine: Settings.preset.cine }); this.post.onUpscaleFail = () => this.upscaleFailed(); this.post.setUpscale(this.sgsrK(), this.sgsrOpts()); /* 91st: Snapdragon Game Super Resolution (Settings → Graphics) */ this.world.glintsOn = Settings.get('wetReflections') !== false; this.atmos.nightBoost = Settings.get('nightBrightness') ?? 1;
-    this.explosions = new Explosions(this); this.vdamage = new VehicleDamage(this); this.propBreak = new PropBreak(this); /* breakaway lamp posts / signal poles */ /* glass, bullets through bodywork, tyres, dents, fire → explosion, flung debris */ this.blood.useFx(this.explosions.U); this.grenades = new Grenades(this); // throwables (key B) + cinematic blasts
+    this.player.game = this; this.explosions = new Explosions(this); this.vdamage = new VehicleDamage(this); this.propBreak = new PropBreak(this); /* breakaway lamp posts / signal poles */ /* glass, bullets through bodywork, tyres, dents, fire → explosion, flung debris */ this.blood.useFx(this.explosions.U); this.grenades = new Grenades(this); // throwables (key B) + cinematic blasts
     try { this.boats = new Boats(this); } catch (e) { console.error('boats', e); this.boats = null; } /* Fort Harbour Marina, the moored fleet, harbour police boats, your boats (boats/Boats.js) */
     this.drunk = new Drunk(this); // vodka in the hero rooms (HeroRooms.js)
     this.loot = new Loot(this); // 64th: cash / belongings / weapons dropped by defeated NPCs (world/Loot.js)
@@ -219,17 +229,31 @@ export class Game {
     // 66th: the police units — squad cars, jeeps and their crews — are built now and kept off the map; wanted levels, patrols
     // and roadblocks take them from this pool and hand them back (PoliceResponse / UnitPool): nothing is built mid-chase
     try { await this.police.pool.prepare((k) => progress(0.9 + 0.03 * k, 'Police units'), tick); } catch (e) { console.warn('police pool', e); }
+    if (checkpoint('police')) return;
     progress(0.93, 'Compiling shaders'); await tick();
     await bootRuntime(this); // saved animation / NPC edits (src/debug, only loaded when some were saved)
     await bootTextures(this); // 59th: Texture Studio replacements (texture-pack/ or the Studio's saved manifest; nothing is loaded when there are none)
     SoundBank.load().catch((e) => console.warn('[sounds]', e)); // replacement recordings: the built-in pack + any saved with the `sounds` window (decoded once audio starts)
     this.world.warm(-500, -400); this.world.update(0.016, { x: -500, z: -400 }, this.camera, this.atmos);
+    // WaterReflection fast-path: skip dynamic vehicles, seated occupants, protagonist/squad, and police on foot in the 384px water reflection pass
+    if (this._reflProv) reflSkipProviders.delete(this._reflProv);
+    this._reflProv = (mark) => {
+      for (const v of LIVE_VEHICLES) if (v.mesh) mark(v.mesh);
+      if (this.player?.ch?.root) mark(this.player.ch.root);
+      if (this.squad?.members) for (const m of this.squad.members) if (m.ch?.root) mark(m.ch.root);
+      if (this.police?.foot) for (const o of this.police.foot) if (o.ch?.root) mark(o.ch.root);
+    };
+    reflSkipProviders.add(this._reflProv);
     try { await this.compileForGame(this.scene, 15000); } catch (e) { console.warn('compile', e); } // the main pass's programs (see compileForGame)
+    if (checkpoint('shaders')) return;
     this.wireEvents();
     DevLock.install(() => { try { this.hud.notify('Developer tools activated', 'Console ( ` ) and Texture Studio are back', 'success', 4); } catch (e) { /* menu */ } }); // the secret code works anywhere in the game
     if (TEST) { window.__BankSound = BankSound; window.__STUNTS = STUNTS; window.__HUMPS = HUMPS; window.__Input = Input; window.__L = L; window.__Vehicle = Vehicle; window.__Character = Character; window.__makePoliceAppearance = makePoliceAppearance; window.__THREE = THREE; window.__lightSets = { forceNightSet, lightLevel, nightSetOn: () => lightLevel() > 0 }; this.stepSim = async (n, dt = 0.05, keys = []) => { for (const k of keys) Input.down.add(k); for (let i = 0; i < n; i++) { this.updatePlay(dt); if (i === 0) Input.pressed.clear(); for (let j = 0; j < 12; j++) await null; /* let story/director promise chains advance like real frames */ } for (const k of keys) Input.down.delete(k); return { x: this.player.x, z: this.player.z, y: this.player.y, v: this.player.vehicle && this.player.vehicle.type, speed: this.player.vehicle ? this.player.vehicle.speed : this.player.speed }; }; }
     progress(1, 'Colombo is ready');
+    if (checkpoint('ready')) return;
+    if (TEST && new URLSearchParams(location.search).has('norender')) this.noRender = true;
     this.last = performance.now(); this.mode = 'intro'; this.loop();
+    if (checkpoint('loop')) return;
   }
   // ================================================================= presentation flow
   async boot() {
@@ -250,11 +274,18 @@ export class Game {
       // exporter advances frame by frame with the picture, so music, dialogue and effects land on the exact video frame
       if (quick === 'trailer2' && new URLSearchParams(location.search).get('export') && window.OfflineAudioContext) Audio.init(new OfflineAudioContext(2, 48000 * 150, 48000));
       await this.load((p, l) => { window.__progress = [p, l]; });
+      if (window.__bootStopped) return; // ?test&bootStop=stage: isolate this completed startup stage
       if (quick === 'new') return this.newGame();
       if (quick === 'trailer') return this.playTrailer(1);
       if (quick === 'trailer2') return this.playTrailer(2);
       if (new URLSearchParams(location.search).get('warm')) await this.enterLoading([[-140, -891.8]]); // &warm=1: the real enter-game loading (streaming, vehicle warm, shader compile) like a player gets
-      this.story.state = Story.freshState(); this.squad.reset(); this.mode = 'play'; this.atmos.hour = 17; this.setupRoomDoor(); this.world.warm(-140, -892); this.player.teleport(-140, -891.8, Math.PI / 2);
+      const quickCheckpoint = (name) => { if (new URLSearchParams(location.search).get('bootStop') === name) { window.__bootStopped = name; return true; } return false; };
+      this.story.state = Story.freshState(); this.squad.reset(); this.mode = 'play'; this.atmos.hour = 17; this.setupRoomDoor();
+      if (quickCheckpoint('quick-core')) return;
+      this.world.warm(-140, -892);
+      if (quickCheckpoint('quick-world')) return;
+      this.player.teleport(-140, -891.8, Math.PI / 2);
+      if (quickCheckpoint('quick-player')) return;
       this.player.cinematic = false; this.player.control = true; this.hud.show(true); this.hud.fade(0, 0.3); this.story.setupWorldActivities(); this.story.startMission('m0', 0); return;
     }
     await this.screens.studioIntro((p) => this.load(p));
@@ -420,6 +451,7 @@ export class Game {
   }
   async playEnding(kind, state) { this.player.control = false; await this.hud.fade(1, 1.2); this.hud.show(false); Input.releaseLock(); this.ignoreUnlock = true; await this.screens.ending(kind, state); this.ignoreUnlock = false; this.hud.show(true); await this.hud.fade(0, 1); this.player.control = true; Input.requestLock(this.canvas); this.autosave(); }
   rebuildPlayer(lookOverride) {
+    if (this.crowd && lookOverride === undefined) this.crowd.viralUntil = 0; // fresh outfit clears ColomboLive street recognition
     const P = this.player; const id = this.squad ? this.squad.activeId : 'dineth'; const fits = this.story.state.outfits || {}; const spec = this.debug?.playerSpec || applyLook(HEROES[id], lookOverride !== undefined ? lookOverride : fits[id]); // wardrobe look (shops) or the tailor's jacket colour (older saves: a colour string)
     const old = P.ch; const parent = old.root.parent; const ch = new Character(spec); ch.root.position.copy(old.root.position); ch.root.rotation.copy(old.root.rotation);
     if (parent) { parent.add(ch.root); parent.remove(old.root); } if (this.grenades) this.grenades.end(); if (this.weapons) { this.weapons.forceHolster(); this.weapons.attach(ch); } old.dispose(); P.ch = ch; if (this.squad) this.squad.replaceChar(id, ch); if (P.vehicle) { const seat = P.vehicle.driverSeat(); ch.root.position.set(seat.x, seat.y, seat.z); ch.root.rotation.set(0, 0, 0); ch.anim.sitIn(seat, 1); ch.anim.update(0.001, 0); }
@@ -477,6 +509,12 @@ export class Game {
     });
     bus.on('pedHit', (p) => { if (p && p.knockedByCar) Audio.crash(4); });
     bus.on('pedReport', (e) => { if (this.police) this.police.report(e); });
+    bus.on('socialPost', (ev) => {
+      if (this.phone) this.phone.pushLivePost(ev);
+      if (ev && ev.playerInvolved && this.mode === 'play' && !this.director.active) {
+        this.hud.notify('ColomboLive · Clip Uploaded', `A witness uploaded footage of you! Open Phone (${this.hud.key('phone')}) → ColomboLive.`, 'warn', 5);
+      }
+    });
     bus.on('pedHit', (p) => { const P = this.player; if (!this.police || !p || this.mode !== 'play' || p.contractKill) return; const src = P.vehicle || P; if (Math.hypot(p.x - src.x, p.z - src.z) > 10) return; if (p.knockedByCar) { if (P.vehicle) this.police.crime(p.x, p.z, 'vehicle'); } else this.police.crime(p.x, p.z, 'assault'); }); // only incidents the player caused
   }
   // ================================================================= input
@@ -522,7 +560,7 @@ export class Game {
     this.fps = lerp(this.fps, 1 / Math.max(raw, 1e-3), 0.05); this.dynRes(Math.min(raw, 0.25));
     Input.pollGamepad();
     const t0 = performance.now(); this.frameStep(dt); this.cpuMon.add(raw * 1000, performance.now() - t0); // 93rd: frame interval + main-thread time of this frame (sim + draw submission)
-    Input.endFrame();
+    if (!(this.mode === 'play' && this.hitstopUntil > performance.now())) Input.endFrame();
   }
   // one frame of simulation + drawing with a given timestep: the rAF loop above, and the trailer's MP4 export
   // (tools/trailer-export: fixed 1/fps steps, every frame captured) which drives it directly while the loop idles (noRender)
@@ -592,7 +630,7 @@ export class Game {
       if (mapOpen) { if (Input.wasPressed('map')) this.toggleMap(false); Audio.updateMusic(dt, {}); } // the map's music keeps playing while the world is frozen
       else if (this.mode === 'play' && this.benchHook) this.benchHook(dt); // 91st: the in-game benchmark (Benchmark.js) flies the camera through the living city
       else if (this.mode === 'play' && this.editorHook) this.editorHook(dt); // a debug editor (src/debug, loaded only when typed) has the frame: the world is frozen, still drawn
-      else if (this.mode === 'play' && !this.paused) this.updatePlay(dt * (this.timeSlow || 1)); // weapon wheel / squad selector slow time
+      else if (this.mode === 'play' && !this.paused && !(this.hitstopUntil > performance.now())) this.updatePlay(dt * (this.timeSlow || 1)); // weapon wheel / squad selector slow time
       else if (this.mode === 'menu' || this.mode === 'intro') this.updateAmbient(dt);
       else if (this.mode === 'trailer' && this.trailerHook) this.trailerHook(dt); // the trailer drives the world and camera itself
       updateLightSets(dt); if (this.post && this.mode === 'play') maintainWarm(this.renderer, this.camera, this.scene, this.post.composer ? this.post.composer.renderTarget1 : null, dt); maintainPoolWarm(this.renderer, this.camera, this.scene, this.post.composer ? this.post.composer.renderTarget1 : null, dt); /* 74th: the walk-in light pool's set, before it switches on */ /* FPS: night-only light pools leave the shaders while dark (identical image); the other state stays compiled */ CAM.copy(this.camera.position); updateVehicleLOD(this.camera); if (this.vfx) this.vfx.update(dt, this.camera, this.atmos); this.instr.update(dt, this.player && this.player.vehicle); /* 84th: live dials for the player's vehicle */ /* 83rd: wipers, AI indicators, rain-on-glass / grime uniforms */ if (this.headRig && this.atmos) this.headRig.update(this.camera, this.player && this.player.vehicle, this.atmos.night, this.indoor ? 1 : (this.seamK || 0));
@@ -741,22 +779,58 @@ export class Game {
     if (door && (!veh || Math.hypot(door.x - P.x, door.z - P.z) < 1.6)) { const H = HERO_ROOMS[door.id]; const me = this.squad?.activeMember?.def?.id || 'dineth'; if (H && door.owner && door.owner !== me) return `${H.name} · locked (switch to ${H.name.split("'")[0]})`; const name = H ? 'your room' : this.interiorName(door.id); if (Input.wasPressed('enter')) I.enter(door); return `${key('enter')} Enter ${name}` + plus; }
     if (veh) { if (Input.wasPressed('enter')) P.enterVehicle(veh, this.traffic); return `${key('enter')} ${veh.driverChar ? 'Take' : 'Get in'} ${VNAMES[veh.type] || 'vehicle'}` + plus; }
     if (lp) return lp; // loot before small talk / helping up (and with a weapon drawn)
-    if (this.weapons && this.weapons.drawn) return null; // armed: no small talk (holster with X)
+    const heroSay = (cat) => {
+      const pool = LINES[cat]; if (!pool || !pool.length) return;
+      const ln = pool[Math.floor(Math.random() * pool.length)];
+      const nm = this.squad?.activeMember?.def?.name || 'Dineth';
+      this.hud.subtitle(nm, ln.si || ln.ta || ln.en, ln.tr || '', 2.4, ln.si ? 'si' : ln.ta ? 'ta' : 'en');
+    };
+    if (this.weapons && this.weapons.drawn) {
+      // Armed hold-up / witness intimidation (within 5.5 m when aiming, or 3.2 m in front)
+      let tgt = this.weapons.aimW > 0.35 && this.weapons.pickPed ? this.weapons.pickPed(5.5)?.p : null;
+      if (!tgt) {
+        let bdA = 3.2; const fxA = Math.sin(P.yaw), fzA = Math.cos(P.yaw);
+        for (const p of this.crowd.peds) { if (p.dead || p.state === 'down') continue; const dx = p.x - P.x, dz = p.z - P.z, d = Math.hypot(dx, dz); if (d < bdA && (dx * fxA + dz * fzA) / (d || 1) > 0.35) { bdA = d; tgt = p; } }
+      }
+      const spec = tgt && this.crowd.interactSpec ? this.crowd.interactSpec(tgt, true) : null;
+      if (!spec) return null;
+      if (Input.wasPressed('interact')) {
+        const res = this.crowd.interact(tgt, spec.e, P);
+        if (res?.playerLine) heroSay(res.playerLine);
+        if (res?.cash > 0) { this.story.pay(res.cash, 'Street hold-up'); this.hud.notify('Hold-up', `Took Rs. ${res.cash.toLocaleString('en-LK')}`, 'warn', 3); }
+      } else if (spec.n && Input.wasPressed('insult') && !P.cover && !P.coverLeft) {
+        const res = this.crowd.interact(tgt, spec.n, P);
+        if (res?.playerLine) heroSay(res.playerLine);
+      }
+      return `${key('interact')} ${spec.eLabel}` + (spec.n ? ` · ${key('insult')} ${spec.nLabel}` : '');
+    }
     { const sp = this.station && this.station.interact(P, key, () => Input.wasPressed('interact')); if (sp) return sp; }
     if (this.cityEvents && !P.vehicle && !I.current) { for (const site of this.cityEvents.sites.values()) { const b = site.info; if (!b || site.shown < 3 || Math.hypot(P.x - b.x, P.z - b.z) > 1.6) continue; if (Input.wasPressed('interact')) { this.phone.toggle(true); this.phone.launch('events'); this.phone.evOpen = site.ev.id; this.phone.row = 0; this.phone.render(); } return `${key('interact')} Event info · ${site.ev.title || site.ev.T.title}`; } } // 81st: read the event's info board → its page in the City Events app // a Fort station shoulder vendor: buy from them
-    // pedestrians: nearest in front within 2.6 m
-    let best = null, bd = 2.6; const fx = Math.sin(P.yaw), fz = Math.cos(P.yaw);
-    for (const p of this.crowd.peds) { if (p.dead) continue; const dx = p.x - P.x, dz = p.z - P.z; const d = Math.hypot(dx, dz); if (d < bd && (dx * fx + dz * fz) / (d || 1) > 0.2) { bd = d; best = p; } }
+    // pedestrians: nearest in front within 2.8 m (or witness filming within 4.0 m)
+    let best = null, bd = 2.8; const fx = Math.sin(P.yaw), fz = Math.cos(P.yaw);
+    for (const p of this.crowd.peds) { if (p.dead) continue; const dx = p.x - P.x, dz = p.z - P.z; const d = Math.hypot(dx, dz); const lim = p.state === 'film' && p.filmPlayer ? 4.0 : bd; if (d < lim && (dx * fx + dz * fz) / (d || 1) > 0.2) { if (d < bd || p.state === 'film') { bd = Math.min(bd, d); best = p; } } }
     if (best && best.state === 'down') { // someone knocked down: help them up (they remember it — Mind.js)
       if (best.awaitMedic || best.helpedUp || (best.ch.rag && best.ch.rag.kin) || (best.koRag && best.koRag.ph)) return null;
       if (Input.wasPressed('interact')) { this.crowd.interact(best, 'help', P); P.ch.anim.play('interact', 1.4); } return `${key('interact')} Help up`; }
     if (best) {
-      if (Input.wasPressed('interact')) { this.crowd.interact(best, 'talk', P); P.ch.anim.play('talk', 1.8); }
-      else if (Input.wasPressed('more')) { this.crowd.interact(best, 'wave', P); P.ch.anim.play('wave', 1.5); }
-      else if (Input.wasPressed('insult') && !P.cover && !P.coverLeft) { this.crowd.interact(best, 'insult', P); P.ch.anim.play('point', 1.2); this.hud.subtitle(this.squad.activeMember.def.name, ['Move, machan!', 'Watch where you\'re going!', 'Nice shirt. Did your grandmother pick it?'][Math.floor(Math.random() * 3)], '', 2); }
-      else if (Input.wasPressed('shove')) { this.crowd.interact(best, 'shove', P); P.ch.anim.play('shove', 0.6); }
-      return `${key('interact')} Talk · ${key('more')} Wave · ${key('insult')} Insult · ${key('shove')} Shove`;
+      const spec = this.crowd.interactSpec ? this.crowd.interactSpec(best, false) : { e: 'talk', eLabel: 'Greet', n: 'insult', nLabel: 'Antagonize' };
+      if (Input.wasPressed('interact')) {
+        const res = this.crowd.interact(best, spec.e, P);
+        P.ch.anim.play(spec.e === 'farewell' ? 'wave' : 'talk', 1.6);
+        if (res?.playerLine) heroSay(res.playerLine);
+      } else if (Input.wasPressed('more')) {
+        this.crowd.interact(best, 'wave', P); P.ch.anim.play('wave', 1.5);
+      } else if (Input.wasPressed('insult') && !P.cover && !P.coverLeft) {
+        const res = this.crowd.interact(best, spec.n, P);
+        P.ch.anim.play(spec.n === 'shove' ? 'shove' : 'point', spec.n === 'shove' ? 0.6 : 1.2);
+        if (res?.playerLine) heroSay(res.playerLine);
+      } else if (Input.wasPressed('shove')) {
+        this.crowd.interact(best, 'shove', P); P.ch.anim.play('shove', 0.6);
+      }
+      return `${key('interact')} ${spec.eLabel} · ${key('more')} Wave · ${key('insult')} ${spec.nLabel} · ${key('shove')} Shove`;
     }
+    const filmer = this.crowd.activeFilmerNear ? this.crowd.activeFilmerNear(P.x, P.z, 22) : null;
+    if (filmer) return `● REC · Witness filming for ColomboLive (${Math.max(1, Math.ceil(5 - (filmer.filmProg || 0)))}s) — approach to warn off`;
     // emotes when nobody is around
     if (Input.wasPressed('more')) { const em = ['wave', 'stretch', 'clap', 'dance', 'look'][Math.floor(Math.random() * 5)]; P.ch.anim.play(em, em === 'dance' ? 5 : 2.2); P.emote = em; }
     return null;
@@ -799,7 +873,7 @@ export class Game {
     if (k === 'cpuWorkers' || k === '*') setWorkerOverride(Settings.get('cpuWorkers')); // 93rd: live (the geometry pool grows / shrinks; 0 = the main-thread paths)
     if (k === 'cpuPanel' || k === '*') { if (Settings.get('cpuPanel')) (this.cpuPanel || (this.cpuPanel = new CpuPanel(this))).show(true); else if (this.cpuPanel) this.cpuPanel.show(false); }
     const pr = Settings.preset; if (!this.post) return;
-    if (k === 'quality' || k === 'resolutionScale' || k === '*') { this.renderer.setPixelRatio(this.outPR()); this.renderer.shadowMap.enabled = pr.shadows; this.atmos.setShadowQuality(pr.shadows, pr.shadowRes); /* the preset's sun shadow resolutions, near + far (was only applied at start-up) */ this.atmos.drawDist = pr.drawDist; this.world.setQuality(Settings.get('quality')); this.post.build({ bloom: pr.bloom, ao: pr.ao, cine: pr.cine }); this.resize(); this.scene.traverse((o) => { if (o.material && o.material.needsUpdate !== undefined && k === 'quality') o.material.needsUpdate = true; }); }
+    if (k === 'quality' || k === 'resolutionScale' || k === '*') { this.renderer.setPixelRatio(this.outPR()); this.renderer.shadowMap.enabled = pr.shadows; this.atmos.setShadowQuality(pr.shadows, pr.shadowRes); /* the preset's sun shadow resolutions, near + far (was only applied at start-up) */ this.atmos.drawDist = pr.drawDist; this.world.setQuality(Settings.get('quality')); this.post.build({ bloom: pr.bloom, ao: pr.ao, cine: pr.cine }); this.resize(); this.scene.traverse((o) => { if (o.material && o.material.needsUpdate !== undefined && (k === 'quality' || k === '*')) o.material.needsUpdate = true; }); }
     if (k === 'upscale' || k === 'sgsrSharpness' || k === 'sgsrEdgeDir' || k === '*') this.applyPR(); // 91st: live — the composer's targets resize, the SGSR pass is added / removed
     if (k === 'wetReflections' || k === '*') { if (this.world) this.world.glintsOn = Settings.get('wetReflections') !== false; }
     if (k === 'lensFlare' || k === 'lightShafts' || k === '*') this.post.setCine(Settings.get('lensFlare') !== false, Settings.get('lightShafts') !== false);

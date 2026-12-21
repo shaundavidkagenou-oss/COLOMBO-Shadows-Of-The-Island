@@ -122,6 +122,35 @@ const ROAD_MACRO = `#include <map_fragment>
 `;
 // mean linear brightness of the road albedo (Road007 ≈ 0.075); the macro term is relative to it
 export const ROAD_MAP_MEAN = { value: 0.075 };
+// Forward light early-out (GTX 1660 Super / Turing night FPS): Three.js's unrolled forward light loops evaluate full Smith-GGX
+// + Fresnel + multi-scattering BRDF (RE_Direct) on EVERY fragment for EVERY point/spot light even when directLight.visible is
+// false (outside distance, outside spot cone, or intensity 0 in LightSets pools). Patching lights_pars_begin + lights_fragment_begin
+// once at load time skips normalize/length/cone math via squared-distance + zero-colour early-out and gates RE_Direct on
+// directLight.visible while preserving the exact RE_Direct(...) call substring that roadSpotSpec hooks below.
+let _lightChunksPatched = false;
+export function patchLightChunks() {
+  if (_lightChunksPatched) return; _lightChunksPatched = true;
+  const oldPt = `void getPointLightInfo( const in PointLight pointLight, const in vec3 geometryPosition, out IncidentLight light ) {\n\t\tvec3 lVector = pointLight.position - geometryPosition;\n\t\tlight.direction = normalize( lVector );\n\t\tfloat lightDistance = length( lVector );\n\t\tlight.color = pointLight.color;\n\t\tlight.color *= getDistanceAttenuation( lightDistance, pointLight.distance, pointLight.decay );\n\t\tlight.visible = ( light.color != vec3( 0.0 ) );\n\t}`;
+  const newPt = `void getPointLightInfo( const in PointLight pointLight, const in vec3 geometryPosition, out IncidentLight light ) {\n\t\tvec3 lVector = pointLight.position - geometryPosition;\n\t\tfloat dist2 = dot( lVector, lVector );\n\t\tif ( ( pointLight.distance > 0.0 && dist2 >= pointLight.distance * pointLight.distance ) || pointLight.color == vec3( 0.0 ) ) {\n\t\t\tlight.color = vec3( 0.0 );\n\t\t\tlight.direction = vec3( 0.0, 1.0, 0.0 );\n\t\t\tlight.visible = false;\n\t\t\treturn;\n\t\t}\n\t\tfloat lightDistance = sqrt( dist2 );\n\t\tlight.direction = lVector / max( lightDistance, 1e-6 );\n\t\tlight.color = pointLight.color * getDistanceAttenuation( lightDistance, pointLight.distance, pointLight.decay );\n\t\tlight.visible = ( light.color != vec3( 0.0 ) );\n\t}`;
+  const oldSp = `void getSpotLightInfo( const in SpotLight spotLight, const in vec3 geometryPosition, out IncidentLight light ) {\n\t\tvec3 lVector = spotLight.position - geometryPosition;\n\t\tlight.direction = normalize( lVector );\n\t\tfloat angleCos = dot( light.direction, spotLight.direction );\n\t\tfloat spotAttenuation = getSpotAttenuation( spotLight.coneCos, spotLight.penumbraCos, angleCos );\n\t\tif ( spotAttenuation > 0.0 ) {\n\t\t\tfloat lightDistance = length( lVector );\n\t\t\tlight.color = spotLight.color * spotAttenuation;\n\t\t\tlight.color *= getDistanceAttenuation( lightDistance, spotLight.distance, spotLight.decay );\n\t\t\tlight.visible = ( light.color != vec3( 0.0 ) );\n\t\t} else {\n\t\t\tlight.color = vec3( 0.0 );\n\t\t\tlight.visible = false;\n\t\t}\n\t}`;
+  const newSp = `void getSpotLightInfo( const in SpotLight spotLight, const in vec3 geometryPosition, out IncidentLight light ) {\n\t\tvec3 lVector = spotLight.position - geometryPosition;\n\t\tfloat dist2 = dot( lVector, lVector );\n\t\tif ( ( spotLight.distance > 0.0 && dist2 >= spotLight.distance * spotLight.distance ) || spotLight.color == vec3( 0.0 ) ) {\n\t\t\tlight.color = vec3( 0.0 );\n\t\t\tlight.direction = vec3( 0.0, 1.0, 0.0 );\n\t\t\tlight.visible = false;\n\t\t\treturn;\n\t\t}\n\t\tfloat lightDistance = sqrt( dist2 );\n\t\tlight.direction = lVector / max( lightDistance, 1e-6 );\n\t\tfloat angleCos = dot( light.direction, spotLight.direction );\n\t\tfloat spotAttenuation = getSpotAttenuation( spotLight.coneCos, spotLight.penumbraCos, angleCos );\n\t\tif ( spotAttenuation > 0.0 ) {\n\t\t\tlight.color = spotLight.color * spotAttenuation * getDistanceAttenuation( lightDistance, spotLight.distance, spotLight.decay );\n\t\t\tlight.visible = ( light.color != vec3( 0.0 ) );\n\t\t} else {\n\t\t\tlight.color = vec3( 0.0 );\n\t\t\tlight.visible = false;\n\t\t}\n\t}`;
+  if (THREE.ShaderChunk.lights_pars_begin.includes(oldPt)) THREE.ShaderChunk.lights_pars_begin = THREE.ShaderChunk.lights_pars_begin.replace(oldPt, newPt);
+  if (THREE.ShaderChunk.lights_pars_begin.includes(oldSp)) THREE.ShaderChunk.lights_pars_begin = THREE.ShaderChunk.lights_pars_begin.replace(oldSp, newSp);
+  const call = 'RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );';
+  // Gate only point & spot light BRDF calls (leaving NUM_SUN_LIGHTS / NUM_DIR_LIGHTS untouched so Atmosphere.js's
+  // preprocessor #if / #endif slice on NUM_DIR_LIGHTS stays on its own lines in GLSL 300 es).
+  let beg = THREE.ShaderChunk.lights_fragment_begin;
+  for (const marker of ['#if ( NUM_POINT_LIGHTS > 0 ) && defined( RE_Direct )', '#if ( NUM_SPOT_LIGHTS > 0 ) && defined( RE_Direct )']) {
+    const mAt = beg.indexOf(marker); if (mAt < 0) continue;
+    const endAt = beg.indexOf('#pragma unroll_loop_end', mAt);
+    const cAt = beg.indexOf(call, mAt);
+    if (cAt > mAt && (endAt < 0 || cAt < endAt) && !beg.slice(mAt, cAt).includes('if ( directLight.visible )')) {
+      beg = beg.slice(0, cAt) + `if ( directLight.visible ) {\n\t\t\t${call}\n\t\t}` + beg.slice(cAt + call.length);
+    }
+  }
+  THREE.ShaderChunk.lights_fragment_begin = beg;
+}
+patchLightChunks();
 function roadSpotSpec(m) {
   m.onBeforeCompile = (sh) => { sh.uniforms.uRoadSpotSpec = ROAD_SPOT_SPEC; sh.uniforms.uRoadWet = ROAD_WET; sh.uniforms.uRoadMapMean = ROAD_MAP_MEAN;
     const pars = THREE.ShaderChunk.lights_physical_pars_fragment.replace('reflectedLight.directSpecular += irradiance * specularBRDF * material.multiScatteringCompensation;', 'reflectedLight.directSpecular += min( irradiance * specularBRDF * material.multiScatteringCompensation, vec3( gSpotCap ) ) * gSpotSpec;');
